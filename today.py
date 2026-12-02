@@ -10,9 +10,21 @@ import hashlib
 # Account permissions: read:Followers, read:Starring, read:Watching
 # Repository permissions: read:Commit statuses, read:Contents, read:Issues, read:Metadata, read:Pull Requests
 # Issues and pull requests permissions not needed at the moment, but may be used in the future
-HEADERS = {'authorization': 'token '+ os.environ['ACCESS_TOKEN']}
-USER_NAME = os.environ['USER_NAME'] # 'Andrew6rant'
-QUERY_COUNT = {'user_getter': 0, 'follower_getter': 0, 'graph_repos_stars': 0, 'recursive_loc': 0, 'graph_commits': 0, 'loc_query': 0}
+TOKEN = os.environ.get('ACCESS_TOKEN', '').strip()
+if not TOKEN:
+    raise RuntimeError("Secret ACCESS_TOKEN nao encontrado! Configure Settings -> Secrets and variables -> Actions -> ACCESS_TOKEN.")
+HEADERS = {'authorization': 'token ' + TOKEN}
+USER_NAME = os.environ['USER_NAME']
+os.makedirs('cache', exist_ok=True)
+QUERY_COUNT = {
+    'user_getter': 0,
+    'follower_getter': 0,
+    'graph_repos_stars': 0,
+    'recursive_loc': 0,
+    'graph_commits': 0,
+    'loc_query': 0,
+    'commit_counter_official': 0,
+}
 
 
 def daily_readme(birthday):
@@ -46,6 +58,9 @@ def simple_request(func_name, query, variables):
     """
     request = requests.post('https://api.github.com/graphql', json={'query': query, 'variables':variables}, headers=HEADERS)
     if request.status_code == 200:
+        payload = request.json()
+        if 'errors' in payload:
+            raise Exception(func_name, 'GraphQL errors:', payload['errors'], QUERY_COUNT)
         return request
     raise Exception(func_name, ' has failed with a', request.status_code, request.text, QUERY_COUNT)
 
@@ -146,9 +161,11 @@ def recursive_loc(owner, repo_name, data, cache_comment, addition_total=0, delet
     variables = {'repo_name': repo_name, 'owner': owner, 'cursor': cursor}
     request = requests.post('https://api.github.com/graphql', json={'query': query, 'variables':variables}, headers=HEADERS) # I cannot use simple_request(), because I want to save the file before raising Exception
     if request.status_code == 200:
-        if request.json()['data']['repository']['defaultBranchRef'] != None: # Only count commits if repo isn't empty
-            return loc_counter_one_repo(owner, repo_name, data, cache_comment, request.json()['data']['repository']['defaultBranchRef']['target']['history'], addition_total, deletion_total, my_commits)
-        else: return 0
+        resp_json = request.json()
+        repo_data = (resp_json.get('data') or {}).get('repository')
+        if repo_data and repo_data.get('defaultBranchRef') is not None:
+            return loc_counter_one_repo(owner, repo_name, data, cache_comment, repo_data['defaultBranchRef']['target']['history'], addition_total, deletion_total, my_commits)
+        return 0, 0, 0
     force_close_file(data, cache_comment) # saves what is currently in the file before this program crashes
     if request.status_code == 403:
         raise Exception('Too many requests in a short amount of time!\nYou\'ve hit the non-documented anti-abuse limit!')
@@ -374,6 +391,44 @@ def commit_counter(comment_size):
     return total_commits
 
 
+def commit_counter_official(acc_date):
+    """
+    Sums official GitHub commits (public + private/restricted) year by year
+    from account creation date until today via GraphQL contributionsCollection.
+    """
+    created_year = int(acc_date[:4])
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    total_commits = 0
+
+    query = '''
+    query($start_date: DateTime!, $end_date: DateTime!, $login: String!) {
+        user(login: $login) {
+            contributionsCollection(from: $start_date, to: $end_date) {
+                totalCommitContributions
+                restrictedContributionsCount
+            }
+        }
+    }'''
+
+    for year in range(created_year, now_utc.year + 1):
+        query_count('commit_counter_official')
+        start_iso = f'{year}-01-01T00:00:00Z'
+        if year == now_utc.year:
+            end_iso = now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')
+        else:
+            end_iso = f'{year}-12-31T23:59:59Z'
+        variables = {
+            'start_date': start_iso,
+            'end_date': end_iso,
+            'login': USER_NAME,
+        }
+        request = simple_request(commit_counter_official.__name__, query, variables)
+        cc = request.json()['data']['user']['contributionsCollection']
+        total_commits += cc['totalCommitContributions'] + cc['restrictedContributionsCount']
+
+    return total_commits
+
+
 def user_getter(username):
     """
     Returns the account ID and creation time of the user
@@ -451,19 +506,11 @@ if __name__ == '__main__':
     formatter('age calculation', age_time)
     total_loc, loc_time = perf_counter(loc_query, ['OWNER', 'COLLABORATOR', 'ORGANIZATION_MEMBER'], 7)
     formatter('LOC (cached)', loc_time) if total_loc[-1] else formatter('LOC (no cache)', loc_time)
-    commit_data, commit_time = perf_counter(commit_counter, 7)
+    commit_data, commit_time = perf_counter(commit_counter_official, acc_date)
     star_data, star_time = perf_counter(graph_repos_stars, 'stars', ['OWNER'])
     repo_data, repo_time = perf_counter(graph_repos_stars, 'repos', ['OWNER'])
     contrib_data, contrib_time = perf_counter(graph_repos_stars, 'repos', ['OWNER', 'COLLABORATOR', 'ORGANIZATION_MEMBER'])
     follower_data, follower_time = perf_counter(follower_getter, USER_NAME)
-
-    # several repositories that I've contributed to have since been deleted.
-    if OWNER_ID == {'id': 'MDQ6VXNlcjU3MzMxMTM0'}: # only calculate for user Andrew6rant
-        archived_data = add_archive()
-        for index in range(len(total_loc)-1):
-            total_loc[index] += archived_data[index]
-        contrib_data += archived_data[-1]
-        commit_data += int(archived_data[-2])
 
     for index in range(len(total_loc)-1): total_loc[index] = '{:,}'.format(total_loc[index]) # format added, deleted, and total LOC
 
